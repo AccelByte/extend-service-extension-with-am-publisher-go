@@ -25,6 +25,7 @@ import (
 	"github.com/go-openapi/loads"
 
 	"extend-custom-guild-service/pkg/common"
+	"extend-custom-guild-service/pkg/observability"
 
 	"github.com/AccelByte/accelbyte-go-sdk/services-api/pkg/repository"
 
@@ -35,10 +36,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
-	"go.opentelemetry.io/contrib/propagators/b3"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/propagation"
-	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
@@ -62,50 +60,42 @@ const (
 
 var (
 	serviceName = "extend-app-service-extension-publisher"
+	appVersion  = common.GetEnv("APP_VERSION", "dev")
 	logLevelStr = common.GetEnv("LOG_LEVEL", "info")
+	logFormat   = common.GetEnv("LOG_FORMAT", "json")
 	basePath    = common.GetBasePath()
 )
 
-// parseSlogLevel converts string log level to slog.Level
-func parseSlogLevel(levelStr string) slog.Level {
-	switch strings.ToLower(levelStr) {
-	case "debug":
-		return slog.LevelDebug
-	case "info":
-		return slog.LevelInfo
-	case "warn", "warning":
-		return slog.LevelWarn
-	case "error", "fatal", "panic":
-		return slog.LevelError
-	default:
-		return slog.LevelInfo
-	}
-}
-
 func main() {
-	// Parse log level from environment variable
-	slogLevel := parseSlogLevel(logLevelStr)
-
-	// Create JSON handler for structured logging
-	opts := &slog.HandlerOptions{
-		Level: slogLevel,
-	}
-	handler := slog.NewJSONHandler(os.Stdout, opts)
-	logger := slog.New(handler)
-	slog.SetDefault(logger) // Set as default logger for the application
+	logger := observability.InitLogging(logFormat, logLevelStr)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// Set up tracing. Observability never blocks boot: InitTracing starts the app normally with
+	// tracing disabled when no OTLP endpoint is configured.
+	// service.name is OTEL_SERVICE_NAME verbatim, so every language reports the same name for the
+	// same app. The Extend platform sets it to the app name.
+	if val := common.GetEnv("OTEL_SERVICE_NAME", ""); val != "" {
+		serviceName = val
+	}
+	shutdownTracing, err := observability.InitTracing(ctx, serviceName, appVersion, observability.AppTypeServiceExtension, common.GetEnv("AB_NAMESPACE", "accelbyte"))
+	if err != nil {
+		logger.WarnContext(ctx, "tracing disabled", slog.String("error", err.Error()))
+	}
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := shutdownTracing(shutdownCtx); err != nil {
+			logger.WarnContext(shutdownCtx, "tracing shutdown failed", slog.String("error", err.Error()))
+		}
+	}()
+
+	// Trace every outgoing HTTP call globally, including AGS SDK calls.
+	http.DefaultTransport = observability.NewTracingRoundTripper()
+
 	loggingOptions := []logging.Option{
 		logging.WithLogOnEvents(logging.StartCall, logging.FinishCall),
-		logging.WithFieldsFromContext(func(ctx context.Context) logging.Fields {
-			if span := trace.SpanContextFromContext(ctx); span.IsSampled() {
-				return logging.Fields{"traceID", span.TraceID().String()}
-			}
-
-			return nil
-		}),
 		logging.WithLevels(logging.DefaultClientCodeToLevel),
 		logging.WithDurationField(logging.DurationToDurationField),
 	}
@@ -160,7 +150,7 @@ func main() {
 	// Configure IAM authorization
 	clientId := configRepo.GetClientId()
 	clientSecret := configRepo.GetClientSecret()
-	err := oauthService.LoginClient(&clientId, &clientSecret)
+	err = oauthService.LoginClient(&clientId, &clientSecret)
 	if err != nil {
 		logger.Error("Error unable to login using clientId and clientSecret", "error", err)
 		os.Exit(1)
@@ -235,32 +225,6 @@ func main() {
 	}()
 	logger.Info("Metrics endpoint", "port", metricsPort, "endpoint", metricsEndpoint)
 
-	// Set Tracer Provider
-	if val := common.GetEnv("OTEL_SERVICE_NAME", ""); val != "" {
-		serviceName = "extend-app-se-pub-" + strings.ToLower(val)
-	}
-	tracerProvider, err := common.NewTracerProvider(serviceName)
-	if err != nil {
-		logger.Error("failed to create tracer provider", "error", err)
-		os.Exit(1)
-	}
-	otel.SetTracerProvider(tracerProvider)
-	defer func(ctx context.Context) {
-		if err := tracerProvider.Shutdown(ctx); err != nil {
-			logger.Error("failed to shutdown tracer provider", "error", err)
-			os.Exit(1)
-		}
-	}(ctx)
-
-	// Set Text Map Propagator
-	otel.SetTextMapPropagator(
-		propagation.NewCompositeTextMapPropagator(
-			b3.New(),
-			propagation.TraceContext{},
-			propagation.Baggage{},
-		),
-	)
-
 	// Start gRPC Server
 	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", grpcServerPort))
 	if err != nil {
@@ -298,11 +262,16 @@ func newGRPCGatewayHTTPServer(
 	// Add logging middleware
 	loggedMux := loggingMiddleware(logger, mux)
 
+	// Wrap with otelhttp so the gateway's HTTP hop gets a SERVER span and inbound W3C/B3 trace
+	// headers are extracted. It wraps loggedMux, not the other way around, so the span is already in
+	// the request context when loggingMiddleware logs the trace_id.
+	tracedMux := otelhttp.NewHandler(loggedMux, "extend-gateway")
+
 	// Add CORS middleware as the outermost layer so that browser preflight
 	// (OPTIONS) requests are answered here before reaching the gateway mux.
 	// It is inert unless CORS_ENABLED=true, so behavior is unchanged by default.
 	corsConfig := common.LoadCORSConfigFromEnv()
-	corsHandler := common.NewCORSMiddleware(corsConfig, logger)(loggedMux)
+	corsHandler := common.NewCORSMiddleware(corsConfig, logger)(tracedMux)
 	if corsConfig.Active() {
 		logger.Info("CORS enabled",
 			"allowedOrigins", corsConfig.AllowedOrigins,
@@ -322,7 +291,7 @@ func loggingMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 		start := time.Now()
 		next.ServeHTTP(w, r)
 		duration := time.Since(start)
-		logger.Info("http request",
+		logger.InfoContext(r.Context(), "http request",
 			"method", r.Method,
 			"path", r.URL.Path,
 			"duration", duration,
