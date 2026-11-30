@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -30,6 +31,13 @@ type tracingRoundTripper struct {
 }
 
 func (t *tracingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	// An instrumented client has already started a CLIENT span for this request and injected its
+	// context: the AGS Go SDK (v0.85+) wraps its transport in otelhttp, on top of this one. A second
+	// span would only duplicate it, so pass the request through untouched.
+	if isClientSpan(trace.SpanFromContext(req.Context())) {
+		return t.base.RoundTrip(req)
+	}
+
 	// Keep the span name low-cardinality — just the method. The AGS SDK embeds
 	// namespace and record keys in the path, so interpolating req.URL.Path here would mint a
 	// unique span name per record/namespace. The path lives in the url.full attribute instead.
@@ -69,6 +77,14 @@ func (t *tracingRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	resp.Body = &spanEndingBody{ReadCloser: resp.Body, span: span}
 
 	return resp, nil
+}
+
+// isClientSpan reports whether span is a recording CLIENT span, i.e. an outbound call already
+// being traced by the caller's own instrumentation.
+func isClientSpan(span trace.Span) bool {
+	ro, ok := span.(sdktrace.ReadOnlySpan)
+
+	return ok && span.IsRecording() && ro.SpanKind() == trace.SpanKindClient
 }
 
 // redactURL renders a URL with every query-parameter value replaced by "REDACTED", keeping the
