@@ -38,9 +38,8 @@ func Tracer() trace.Tracer { return otel.Tracer(tracerScope) }
 func InitTracing(ctx context.Context, serviceName, version, appType, namespace string) (func(context.Context) error, error) {
 	tracerScope = serviceName
 
-	// Propagators: tracecontext, baggage, b3multi — in that order. B3 MUST inject the multi-header
-	// encoding: the Java Extend template runs the ADOT agent with -Dotel.propagators=b3multi and
-	// will not read b3's single-header default.
+	// Propagators: tracecontext, baggage and b3, in that order. b3 uses the multi-header encoding,
+	// which the Extend apps in every language read, so a trace continues across all of them.
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{},
 		propagation.Baggage{},
@@ -65,7 +64,8 @@ func InitTracing(ctx context.Context, serviceName, version, appType, namespace s
 	}
 
 	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exporter),
+		// URL attributes are redacted on export, whichever instrumentation created the span.
+		sdktrace.WithBatcher(newRedactingExporter(exporter)),
 		sdktrace.WithResource(res),
 		// Keep every span here. The Extend platform applies its own sampling downstream; sampling
 		// here too would sample twice.
@@ -73,12 +73,8 @@ func InitTracing(ctx context.Context, serviceName, version, appType, namespace s
 	)
 	otel.SetTracerProvider(tp)
 
-	return func(ctx context.Context) error {
-		if err := tp.ForceFlush(ctx); err != nil {
-			return err
-		}
-		return tp.Shutdown(ctx)
-	}, nil
+	// Shutdown exports the spans still buffered, then closes the exporter.
+	return tp.Shutdown, nil
 }
 
 // newExporter honours OTEL_EXPORTER_OTLP_PROTOCOL (grpc, http/protobuf). Endpoint, headers and
@@ -135,23 +131,18 @@ func StartSpan(ctx context.Context, name string, opts ...trace.SpanStartOption) 
 // the otelgrpc SERVER span) rather than adding a redundant child.
 func SpanFromContext(ctx context.Context) trace.Span { return trace.SpanFromContext(ctx) }
 
-// DetachContext keeps the trace but drops cancellation and deadlines, for fire-and-forget work
-// The span context is round-tripped through a carrier into a fresh root context, so a
-// goroutine outliving its request stays linked to the trace without inheriting its deadline.
+// DetachContext returns a context for fire-and-forget work that outlives the request: it keeps
+// everything ctx carries (the active span, so the work stays in the request's trace, the logger
+// and baggage) but drops ctx's cancellation and deadline. Give the work its own timeout:
 //
+//	detached := observability.DetachContext(ctx)
 //	go func() {
-//	    ctx := observability.DetachContext(ctx)
-//	    ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+//	    ctx, cancel := context.WithTimeout(detached, 10*time.Second)
 //	    defer cancel()
 //	    ...
 //	}()
 func DetachContext(ctx context.Context) context.Context {
-	carrier := propagation.MapCarrier{}
-	otel.GetTextMapPropagator().Inject(ctx, carrier)
-
-	detached := otel.GetTextMapPropagator().Extract(context.Background(), carrier)
-
-	return ContextWithLogger(detached, LoggerFromContext(ctx))
+	return context.WithoutCancel(ctx)
 }
 
 // InjectCarrier serialises the active trace context into a map suitable for a message or event

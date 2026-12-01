@@ -6,11 +6,16 @@ package observability
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
+	"strconv"
+	"strings"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -22,7 +27,7 @@ import (
 //  3. emits exactly one ERROR log line, carrying trace_id.
 //
 // Log once: the layer that handles the error calls this. Layers that wrap and return MUST NOT
-// also call it, or one failure becomes six lines.
+// also call it, so one failure produces one log line.
 //
 // msg must be a constant string — put the variable detail in attrs.
 func RecordError(ctx context.Context, err error, msg string, attrs ...slog.Attr) {
@@ -30,9 +35,9 @@ func RecordError(ctx context.Context, err error, msg string, attrs ...slog.Attr)
 	span.SetStatus(codes.Error, msg)
 
 	if err != nil {
-		span.RecordError(err)
+		recordException(span, err)
 		span.SetAttributes(attribute.String(AttrErrorType, errorType(err)))
-		attrs = append(attrs, slog.String("error", err.Error()))
+		attrs = append(attrs, slog.String("error", errorText(err)))
 	}
 
 	LoggerFromContext(ctx).LogAttrs(ctx, slog.LevelError, msg, attrs...)
@@ -41,9 +46,8 @@ func RecordError(ctx context.Context, err error, msg string, attrs ...slog.Attr)
 // RecordClientError records an *expected* client-fault outcome — NOT_FOUND, ALREADY_EXISTS,
 // INVALID_ARGUMENT, any 4xx that is a valid result rather than a bug.
 //
-// It deliberately leaves span status UNSET and logs at WARN: marking these ERROR is
-// what turns a dashboard red for traffic that is working as designed. The outcome is still
-// visible on the span as an event plus error.type.
+// It leaves span status UNSET and logs at WARN, so traffic that is working as designed does not
+// show up as failures. The outcome is still visible on the span as an event plus error.type.
 func RecordClientError(ctx context.Context, err error, msg string, attrs ...slog.Attr) {
 	span := trace.SpanFromContext(ctx)
 
@@ -51,12 +55,36 @@ func RecordClientError(ctx context.Context, err error, msg string, attrs ...slog
 		span.AddEvent(msg, trace.WithAttributes(
 			attribute.String(AttrErrorType, errorType(err)),
 		))
-		attrs = append(attrs, slog.String("error", err.Error()))
+		attrs = append(attrs, slog.String("error", errorText(err)))
 	} else {
 		span.AddEvent(msg)
 	}
 
 	LoggerFromContext(ctx).LogAttrs(ctx, slog.LevelWarn, msg, attrs...)
+}
+
+// recordException adds the standard "exception" event to span, with the error text redacted by
+// errorText.
+func recordException(span trace.Span, err error) {
+	span.AddEvent(semconv.ExceptionEventName, trace.WithAttributes(
+		semconv.ExceptionType(errorType(err)),
+		semconv.ExceptionMessage(errorText(err)),
+	))
+}
+
+// errorText returns err's message for logs and spans. When the error comes from an HTTP call, its
+// message contains the request URL; that URL is redacted the same way as url.full, so query
+// values and user info do not leak through error messages.
+func errorText(err error) string {
+	text := err.Error()
+
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.URL != "" {
+		// url.Error quotes the URL in its message.
+		text = strings.ReplaceAll(text, strconv.Quote(urlErr.URL), strconv.Quote(redactURLString(urlErr.URL)))
+	}
+
+	return text
 }
 
 // errorType returns the concrete type name of the error, which is low cardinality and safe as a

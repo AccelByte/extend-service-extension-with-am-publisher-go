@@ -76,6 +76,9 @@ func normaliseAttr(groups []string, a slog.Attr) slog.Attr {
 // This is why business code MUST use the context-aware methods — InfoContext, WarnContext,
 // ErrorContext, DebugContext — or go through RecordError. A bare logger.Info(...) cannot be
 // correlated, because slog only hands the context to the handler on the ...Context variants.
+//
+// Do not call WithGroup on a logger whose lines must correlate with traces: slog puts every field
+// added after WithGroup, trace_id and span_id included, inside the group.
 type traceHandler struct{ slog.Handler }
 
 func (h traceHandler) Handle(ctx context.Context, r slog.Record) error {
@@ -107,7 +110,7 @@ func ContextWithLogger(ctx context.Context, logger *slog.Logger) context.Context
 // (namespace, user, operation) travel with it:
 //
 //	observability.LoggerFromContext(ctx).InfoContext(ctx, "record updated",
-//	    slog.String(observability.AttrFooID, id))
+//	    slog.String(observability.AttrAGSUserID, userID))
 func LoggerFromContext(ctx context.Context) *slog.Logger {
 	if logger, ok := ctx.Value(loggerKey{}).(*slog.Logger); ok && logger != nil {
 		return logger
