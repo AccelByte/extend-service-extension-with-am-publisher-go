@@ -168,6 +168,8 @@ func main() {
 	publisherConn, err := grpc.NewClient(
 		publisherServiceAddr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		// Traces each publish call and carries the trace context to the publisher service.
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
 	)
 	if err != nil {
 		logger.Error("Failed to connect to publisher service", "address", publisherServiceAddr, "error", err)

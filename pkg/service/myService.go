@@ -7,9 +7,10 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"extend-custom-guild-service/pkg/observability"
 	pb "extend-custom-guild-service/pkg/pb"
 	asyncMessaging "extend-custom-guild-service/pkg/pb/async_messaging"
-	"log"
+	"log/slog"
 	"time"
 
 	"github.com/AccelByte/accelbyte-go-sdk/cloudsave-sdk/pkg/cloudsaveclient/admin_game_record"
@@ -61,19 +62,28 @@ func (g MyServiceServerImpl) Join(
 		return nil, status.Errorf(codes.Internal, "failed to marshal event: %v", err)
 	}
 
+	// The metadata carries this request's trace context, so a consumer can link its handling of
+	// the message back to this request.
+	metadata := observability.InjectCarrier(ctx)
+	metadata["PlayerId"] = req.PlayerId
+
 	msg := &asyncMessaging.PublishMessageRequest{
-		Body:  string(bodyBytes),
-		Topic: topic,
-		Metadata: map[string]string{
-			"PlayerId": req.PlayerId,
-		},
+		Body:     string(bodyBytes),
+		Topic:    topic,
+		Metadata: metadata,
 	}
 
 	if !g.publishEnabled {
-		log.Printf("Publishing disabled - message would be published: %+v", msg)
+		// The body is not logged: it is message content, which may hold player data.
+		observability.LoggerFromContext(ctx).InfoContext(ctx, "publishing disabled, message not published",
+			slog.String(observability.AttrMessagingDestinationName, topic),
+			slog.String(observability.AttrAGSUserID, req.PlayerId),
+		)
 	} else {
 		_, err = g.publisherClient.PublishMessage(ctx, msg)
 		if err != nil {
+			observability.RecordError(ctx, err, "failed to publish message",
+				slog.String(observability.AttrMessagingDestinationName, topic))
 			return nil, status.Errorf(codes.Internal, "failed to publish message: %v", err)
 		}
 	}

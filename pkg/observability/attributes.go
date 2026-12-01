@@ -19,6 +19,9 @@ const (
 	AttrDBOperationName  = "db.operation.name"
 	AttrDBCollectionName = "db.collection.name"
 
+	// AttrMessagingDestinationName is the async messaging topic a message is published to.
+	AttrMessagingDestinationName = "messaging.destination.name"
+
 	// Declared explicitly rather than via a semconv package constant so the key does not move
 	// when the semconv module is upgraded.
 	AttrDeploymentEnvironmentName = "deployment.environment.name"
@@ -58,6 +61,7 @@ var Registry = []string{
 	AttrDBSystemName,
 	AttrDBOperationName,
 	AttrDBCollectionName,
+	AttrMessagingDestinationName,
 	AttrDeploymentEnvironmentName,
 
 	AttrAGSNamespace,
